@@ -73,3 +73,41 @@ yarn-error.log
 !.yarn/releases
 !.yarn/sdks
 !.yarn/versions
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+logs/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+.Python
+.python-version
+.venv/
+venv/
+ENV/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Notebook / editor artifacts
+.ipynb_checkpoints/
+
+# Backend generated local data
+backend/**/__pycache__/
+backend/memory/data/*.index
+backend/vectorstore/data/*.index
+
+# Large local model artifacts
+backend/models/*.gguf
