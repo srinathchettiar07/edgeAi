@@ -15,7 +15,11 @@ order and trims content that would exceed the context window.
 
 from __future__ import annotations
 
+import logging
+
 from llm_service import LLMService, build_history_block
+
+logger = logging.getLogger(__name__)
 
 # --- Token budget allocation (out of 2048) ----------------------
 MAX_CONTEXT = 2048
@@ -45,81 +49,95 @@ def build_prompt(
     """
     recent_messages = recent_messages or []
 
-    # --- 1. Fixed costs: system prompt + user message + generation ---
+    # Keep only the mandatory recent context window (last 2 turns = 4 messages).
+    mandatory_recent = recent_messages[-4:]
+
+    # --- 1. Mandatory blocks: system + recent turns + user + generation reserve ---
     system_block = f"<|im_start|>system\n{system}<|im_end|>\n"
     user_block = f"<|im_start|>user\n{user_message}<|im_end|>\n<|im_start|>assistant\n"
+    history_block = build_history_block(mandatory_recent)
 
-    fixed_tokens = (
+    mandatory_tokens = (
         llm.count_tokens(system_block)
+        + llm.count_tokens(history_block)
         + llm.count_tokens(user_block)
         + GENERATION_RESERVE
     )
 
-    remaining = MAX_CONTEXT - fixed_tokens
+    remaining = MAX_CONTEXT - mandatory_tokens
 
-    # --- 2. Global memory (cross-conversation) ---
-    global_memory_block = ""
-    if global_memory:
-        candidate = f"<|im_start|>system\nGlobal memory:\n{global_memory}<|im_end|>\n"
-        t = llm.count_tokens(candidate)
-        if t <= min(GLOBAL_MEMORY_BUDGET, remaining):
-            global_memory_block = candidate
-            remaining -= t
+    # If mandatory context alone exceeds budget, keep all 4 recent messages but
+    # progressively trim optional blocks to empty (handled below via remaining <= 0).
 
-    # --- 3. Conversation summary (long-term memory) ---
-    summary_block = ""
-    if summary:
-        candidate = f"<|im_start|>system\nConversation summary:\n{summary}<|im_end|>\n"
-        t = llm.count_tokens(candidate)
-        if t <= min(SUMMARY_BUDGET, remaining):
-            summary_block = candidate
-            remaining -= t
+    # --- 2. Optional blocks in strict trim order ---
+    # Priority order for trimming when budget is tight:
+    # 1) semantic retrieval, 2) conversation summary, 3) global memory.
+    # Build order in prompt remains: system -> recent -> global -> summary -> retrieval -> user.
 
-    # --- 4. Retrieved semantic context ---
-    retrieved_block = ""
-    if retrieved:
-        candidate = f"<|im_start|>system\nRelevant past messages:\n{retrieved}<|im_end|>\n"
-        t = llm.count_tokens(candidate)
-        if t <= min(RETRIEVAL_BUDGET, remaining):
-            retrieved_block = candidate
-            remaining -= t
-        else:
-            # Trim to fit: take lines until budget is hit
-            lines = retrieved.split("\n")
-            trimmed = []
-            for line in lines:
-                test = f"<|im_start|>system\nRelevant past messages:\n" + "\n".join(trimmed + [line]) + "<|im_end|>\n"
-                if llm.count_tokens(test) <= min(RETRIEVAL_BUDGET, remaining):
-                    trimmed.append(line)
-                else:
-                    break
-            if trimmed:
-                retrieved_block = f"<|im_start|>system\nRelevant past messages:\n" + "\n".join(trimmed) + "<|im_end|>\n"
-                remaining -= llm.count_tokens(retrieved_block)
+    def _fit_block(header: str, content: str, cap: int, budget: int) -> tuple[str, int]:
+        if not content or budget <= 0 or cap <= 0:
+            return "", budget
+        max_allowed = min(cap, budget)
+        candidate = f"<|im_start|>system\n{header}\n{content}<|im_end|>\n"
+        if llm.count_tokens(candidate) <= max_allowed:
+            return candidate, budget - llm.count_tokens(candidate)
 
-    # --- 5. Recent messages (short-term memory) ---
-    # Walk backwards from most recent, fitting as many turns as possible
-    history_block = ""
-    if recent_messages:
-        included = []
-        for msg in reversed(recent_messages):
-            turn = f"<|im_start|>{msg['role']}\n{msg['content']}<|im_end|>\n"
-            t = llm.count_tokens(turn)
-            if t <= remaining:
-                included.insert(0, msg)
-                remaining -= t
+        lines = content.split("\n")
+        kept: list[str] = []
+        for line in lines:
+            test = f"<|im_start|>system\n{header}\n" + "\n".join(kept + [line]) + "<|im_end|>\n"
+            if llm.count_tokens(test) <= max_allowed:
+                kept.append(line)
             else:
                 break
-        history_block = build_history_block(included)
+        if not kept:
+            return "", budget
+        block = f"<|im_start|>system\n{header}\n" + "\n".join(kept) + "<|im_end|>\n"
+        return block, budget - llm.count_tokens(block)
 
-    # --- 6. Assemble final prompt ---
+    retrieved_block = ""
+    summary_block = ""
+    global_memory_block = ""
+
+    # Allocate from lowest priority to highest optional priority so higher-priority
+    # optional context is preserved under pressure.
+    if remaining > 0:
+        retrieved_block, remaining = _fit_block(
+            "Relevant past messages:",
+            retrieved,
+            RETRIEVAL_BUDGET,
+            remaining,
+        )
+    if remaining > 0:
+        summary_block, remaining = _fit_block(
+            "Conversation summary:",
+            summary,
+            SUMMARY_BUDGET,
+            remaining,
+        )
+    if remaining > 0:
+        global_memory_block, remaining = _fit_block(
+            "Global memory:",
+            global_memory,
+            GLOBAL_MEMORY_BUDGET,
+            remaining,
+        )
+
+    # --- 3. Assemble final prompt in required order ---
     prompt = (
         system_block
+        + history_block
         + global_memory_block
         + summary_block
         + retrieved_block
-        + history_block
         + user_block
+    )
+
+    logger.debug(
+        "Prompt build stats: recent_injected=%d mandatory_recent_target=4 final_tokens=%d remaining_budget=%d",
+        len(mandatory_recent),
+        llm.count_tokens(prompt),
+        remaining,
     )
     return prompt
 

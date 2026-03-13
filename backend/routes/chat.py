@@ -1,4 +1,5 @@
 import json
+import logging
 
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
@@ -17,8 +18,8 @@ from memory.context_builder import build_prompt
 from memory.summarizer import maybe_summarize
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
-HISTORY_LIMIT = 10
 RETRIEVAL_TOP_K = 5
 
 
@@ -32,6 +33,7 @@ def _retrieve_context(request: Request, query: str, exclude_msg_ids: set[int]) -
     query_vec = embed_svc.embed(query)
     results = faiss_idx.search(query_vec, top_k=RETRIEVAL_TOP_K, exclude_ids=exclude_msg_ids)
     if not results:
+        logger.debug("Semantic retrieval: results=0")
         return ""
 
     msg_ids = [mid for mid, _score in results]
@@ -41,6 +43,7 @@ def _retrieve_context(request: Request, query: str, exclude_msg_ids: set[int]) -
     for msg in messages:
         role = msg["role"].capitalize()
         lines.append(f"{role}: {msg['content']}")
+    logger.debug("Semantic retrieval: results=%d returned_messages=%d", len(results), len(messages))
     return "\n".join(lines)
 
 
@@ -77,11 +80,20 @@ async def chat(body: ChatRequest, request: Request):
     _index_message(request, user_msg_id, body.message)
 
     # --- gather memory components ---
-    recent = get_recent_messages(conv_id, limit=HISTORY_LIMIT)
-    history_msgs = recent[:-1] if recent else []       # exclude the message we just added
+    recent = get_recent_messages(conv_id, limit=5)
+    history_msgs = (recent[:-1] if recent else [])[-4:]       # last 4 messages before current user message
     recent_ids = {m["id"] for m in recent}
     global_memory_text = memory_svc.format_for_prompt(body.message) if memory_svc else ""
     retrieved_text = _retrieve_context(request, body.message, exclude_msg_ids=recent_ids)
+
+    memory_items_count = len([line for line in global_memory_text.splitlines() if line.strip()]) if global_memory_text else 0
+    retrieval_lines_count = len([line for line in retrieved_text.splitlines() if line.strip()]) if retrieved_text else 0
+    logger.debug(
+        "Context inputs: recent_messages=%d memory_items=%d retrieval_lines=%d",
+        len(history_msgs),
+        memory_items_count,
+        retrieval_lines_count,
+    )
 
     conv = get_conversation(conv_id)
     summary = (conv or {}).get("summary") or ""
